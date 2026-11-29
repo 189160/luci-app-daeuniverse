@@ -1,0 +1,114 @@
+#!/bin/sh
+# 接口地址变化时按激活引擎（daeuniverse.config.core）分流：
+#   honk → 替换 route.dae 里的 AUTO_*_IP 占位行为实际地址（5 秒防抖，内容有变化才 hot_reload）
+#   dae  → 接口地址变化时 reload / 拉起（5 秒防抖，地址未变不 reload）
+
+if [ "$ACTION" != "ifup" ] && [ "$ACTION" != "ifupdate" ]; then
+    exit 0
+fi
+
+if [ "$ACTION" = "ifupdate" ]; then
+    if [ -z "$IFUPDATE_ADDRESSES" ] && [ -z "$IFUPDATE_DATA" ]; then
+        exit 0
+    fi
+fi
+
+[ "$(uci -q get daeuniverse.config.enabled)" = "1" ] || exit 0
+
+CORE="$(uci -q get daeuniverse.config.core 2>/dev/null)"
+[ -n "$CORE" ] || CORE="honk"
+
+case "$CORE" in
+    honk) CONF_DIR="/etc/daeuniverse/honk" ;;
+    dae)  CONF_DIR="/etc/daeuniverse/dae" ;;
+    *)    exit 0 ;;
+esac
+
+conf_get() {
+    sed -n "s/^[[:space:]]*$1[[:space:]]*:[[:space:]]*//p" "$CONF_DIR"/config.dae "$CONF_DIR"/config.d/*.dae 2>/dev/null \
+    | sed 's/#.*$//' | tr -d "\"' \t\r" | sed -n '$p' | cut -d, -f1
+}
+
+WAN_IF="$(conf_get wan_interface)"
+LAN_IF="$(conf_get lan_interface)"
+[ -z "$LAN_IF" ] || [ "$LAN_IF" = "auto" ] && LAN_IF="br-lan"
+
+case "$WAN_IF" in
+"" | auto)
+    . /lib/functions/network.sh
+    network_flush_cache
+    network_find_wan NET_IF
+    network_get_device WAN_IF "$NET_IF" 2>/dev/null
+    [ -z "$WAN_IF" ] && WAN_IF="$NET_IF"
+    ;;
+esac
+
+[ -n "$DEVICE" ] && [ "$DEVICE" != "$WAN_IF" ] && [ "$DEVICE" != "$LAN_IF" ] && exit 0
+
+DEBOUNCE_FILE="/tmp/run/daeuniverse_hotplug_gen"
+mkdir -p /tmp/run
+my_gen="$$.$(date +%s)"
+echo "$my_gen" > "$DEBOUNCE_FILE"
+
+(
+    sleep 5
+    [ "$(cat "$DEBOUNCE_FILE" 2>/dev/null)" = "$my_gen" ] || exit 0
+
+    case "$CORE" in
+    honk)
+        ROUTE_FILE="/etc/daeuniverse/honk/config.d/route.dae"
+        for m in AUTO_WAN4_IP AUTO_WAN6_IP AUTO_LAN6_IP; do
+            if ! grep -q "# $m" "$ROUTE_FILE" 2>/dev/null; then
+                exit 0
+            fi
+        done
+
+        WAN4=$(ip -o -4 addr show dev "$WAN_IF" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | sed -n '1p')
+        WAN6=$(ip -o -6 addr show dev "$WAN_IF" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | grep -Ev '^(fe80|f[cd])' | sed -n '1p')
+        [ -z "$WAN6" ] && WAN6=$(ubus call network.interface.wan6 status 2>/dev/null | jsonfilter -e '@.ipv6-address[0].address')
+        LAN6=$(ip -o -6 addr show dev "$LAN_IF" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | grep -Ev '^(fe80|f[cd])' | sed -n '1p')
+        [ -z "$LAN6" ] && LAN6=$(ubus call network.interface.lan status 2>/dev/null | jsonfilter -e '@.ipv6-address[0].address')
+
+        # 地址取不到时 $WAN4/$WAN6/$LAN6 为空串，awk 保留原占位行 —— 不能写出 dip() 空条目。
+        TMP=$(mktemp) || exit 0
+        awk -v w4="$WAN4" -v w6="$WAN6" -v l6="$LAN6" '
+          /# AUTO_WAN4_IP/ { if (w4 != "") print "    dip(" w4 ") -> direct(must)  # AUTO_WAN4_IP"; else print; next }
+          /# AUTO_WAN6_IP/ { if (w6 != "") print "    dip(" w6 ") -> direct(must)  # AUTO_WAN6_IP"; else print; next }
+          /# AUTO_LAN6_IP/ { if (l6 != "") print "    dip(" l6 ") -> direct(must)  # AUTO_LAN6_IP"; else print; next }
+          { print }
+        ' "$ROUTE_FILE" > "$TMP"
+
+        if cmp -s "$TMP" "$ROUTE_FILE"; then
+            rm -f "$TMP"
+            exit 0
+        fi
+
+        # 落盘固定权限：mv 会把 mktemp 的 0600 带成目标文件权限，install 不会
+        if command -v install >/dev/null 2>&1; then
+            install -m 640 "$TMP" "$ROUTE_FILE" || { rm -f "$TMP"; exit 1; }
+        else
+            cat "$TMP" > "$ROUTE_FILE" && chmod 640 "$ROUTE_FILE" || { rm -f "$TMP"; exit 1; }
+        fi
+        rm -f "$TMP"
+
+        /etc/init.d/daeuniverse running && /etc/init.d/daeuniverse hot_reload
+        ;;
+    dae)
+        UPTIME=$(cut -d. -f1 /proc/uptime 2>/dev/null)
+        [ -n "$UPTIME" ] && [ "$UPTIME" -lt 30 ] && exit 0
+
+        if /etc/init.d/daeuniverse running; then
+            # 接口地址未变化时不 reload，避免白推进 routing generation
+            STATE_FILE="/tmp/run/daeuniverse_hotplug_state"
+            fp="$(ip -o addr show dev "$WAN_IF" 2>/dev/null | awk '{print $4}' | tr '\n' ' ')$(ip -o addr show dev "$LAN_IF" 2>/dev/null | awk '{print $4}' | tr '\n' ' ')"
+            if [ -f "$STATE_FILE" ] && [ "$(cat "$STATE_FILE" 2>/dev/null)" = "$fp" ]; then
+                exit 0
+            fi
+            printf '%s' "$fp" > "$STATE_FILE"
+            /etc/init.d/daeuniverse hot_reload
+        else
+            /etc/init.d/daeuniverse start
+        fi
+        ;;
+    esac
+) &

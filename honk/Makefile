@@ -1,0 +1,97 @@
+# SPDX-License-Identifier: GPL-2.0-only
+
+include $(TOPDIR)/rules.mk
+
+PKG_NAME:=honk
+PKG_VERSION:=2026.11.25_beta7
+PKG_RELEASE:=1
+
+# 核心来源：上游 daeuniverse/honk 的 `v*` release 资产（预编译，免自建）。
+# 随包变体 = native-api（非 stock，即 jemalloc），cargo feature 为
+# ebpf,rprx,native-api,jemalloc —— **不含 native-ui，也不含 clash-api**。
+# 因此面板走目录形式：在 api.dae 里写 `ui: 'embedded'` 会让核心启动失败
+# （embedded native UI requires the native-ui feature）。
+#
+# 版本派生：release published_at 的 UTC 日期 + tag 的 beta 序数 ⇒ <日期>_beta<序数>。
+#
+#   HONK_RELEASE_TAG  上游 release tag（拼资产 URL、并据此派生 PKG_VERSION）
+#   HONK_COMMIT       该 tag 对应的 commit（更新脚本判变与溯源）
+HONK_RELEASE_TAG:=v0.1.0-beta.7
+HONK_COMMIT:=f7415d0ac505e330cf22bda562719d396e6b9a26
+
+# 两个 musl（native-api = jemalloc）资产的 sha256，取自上游 release 的 SHA256SUMS；
+# scripts/update_honk_version.sh 会再下载两个资产做一次交叉校验（PKG_HASH 让 CI 在
+# 字节不符时 fail-loud）。
+HONK_HASH_X86_64:=7120e452cfd6df9fb35aced1f2a833e99758b08ac4ee1ad87686091de35873c5
+HONK_HASH_AARCH64:=21762df30fe893775435e00f467f48bf86f4f4b628fc05c0345138725b87638f
+
+PKG_LICENSE:=GPL-3.0-only
+PKG_LICENSE_FILES:=LICENSE
+PKG_MAINTAINER:=luci-app-honk maintainers
+
+ifeq ($(ARCH),x86_64)
+  HONK_TARGET:=x86_64-unknown-linux-musl
+  HONK_HASH:=$(HONK_HASH_X86_64)
+else ifeq ($(ARCH),aarch64)
+  HONK_TARGET:=aarch64-unknown-linux-musl
+  HONK_HASH:=$(HONK_HASH_AARCH64)
+endif
+
+# 变体后缀：-native-api = 非 stock（jemalloc）；上游另有 -stock / -clash-api / -full
+HONK_VARIANT:=-native-api
+HONK_ASSET:=honk-core-$(HONK_RELEASE_TAG)-$(HONK_TARGET)$(HONK_VARIANT).tar.gz
+
+PKG_SOURCE:=$(HONK_ASSET)
+PKG_SOURCE_URL:=https://github.com/daeuniverse/honk/releases/download/$(HONK_RELEASE_TAG)/
+PKG_HASH:=$(HONK_HASH)
+
+include $(INCLUDE_DIR)/package.mk
+
+define Package/honk
+  SECTION:=net
+  CATEGORY:=Network
+  SUBMENU:=Web Servers/Proxies
+  TITLE:=honk - eBPF transparent proxy engine (dae-compatible)
+  URL:=https://github.com/daeuniverse/honk
+  DEPENDS:=@(x86_64||aarch64) \
+    +ca-bundle +ip-full \
+    +kmod-sched-core +kmod-sched-bpf +kmod-veth +kmod-nft-queue \
+    +v2ray-geoip +v2ray-geosite \
+    +@KERNEL_XDP_SOCKETS
+endef
+
+define Package/honk/conffiles
+/etc/daeuniverse/honk/
+endef
+
+define Build/Prepare
+	mkdir -p $(PKG_BUILD_DIR)
+	$(TAR) -xzf $(DL_DIR)/$(PKG_SOURCE) -C $(PKG_BUILD_DIR) --strip-components=1
+endef
+
+define Build/Compile
+	true
+endef
+
+define Package/honk/install
+	# package-pack.mk 把本定义展开为单条 recipe 行、由单个 sh -c 执行：退出码取自
+	# 最后一条命令，前面的失败会被掩蔽。首行 set -e 与之对冲。
+	set -e
+	$(INSTALL_DIR) $(1)/usr/bin
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/honk-core $(1)/usr/bin/honk-core
+
+	$(INSTALL_DIR) $(1)/etc/daeuniverse/honk/config.d
+	$(INSTALL_CONF) $(CURDIR)/files/config.dae $(1)/etc/daeuniverse/honk/config.dae
+	$(INSTALL_CONF) $(CURDIR)/files/config.d/node.dae $(1)/etc/daeuniverse/honk/config.d/node.dae
+	$(INSTALL_CONF) $(CURDIR)/files/config.d/route.dae $(1)/etc/daeuniverse/honk/config.d/route.dae
+	$(INSTALL_CONF) $(CURDIR)/files/config.d/dns.dae $(1)/etc/daeuniverse/honk/config.d/dns.dae
+	# native_api 配置参考（随包附带，enabled: false 保持不启动；conffile ⇒ 升级不会覆盖用户改动）
+	$(INSTALL_CONF) $(CURDIR)/files/config.d/api.dae $(1)/etc/daeuniverse/honk/config.d/api.dae
+
+	# 再分发伴随义务：核心归档顶层的 LICENSE（GPL-3.0）。精简变体的归档内没有 doona/。
+	# 该条置于 recipe 末尾：退出码即它的成败。
+	$(INSTALL_DIR) $(1)/usr/share/licenses/honk
+	$(INSTALL_DATA) $(PKG_BUILD_DIR)/LICENSE $(1)/usr/share/licenses/honk/LICENSE
+endef
+
+$(eval $(call BuildPackage,honk))

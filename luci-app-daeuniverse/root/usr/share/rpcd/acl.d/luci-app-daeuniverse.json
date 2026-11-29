@@ -1,0 +1,50 @@
+{
+	"luci-app-daeuniverse": {
+		"description": "Grant access for luci-app-daeuniverse",
+		"read": {
+			"ubus": {
+				"system": [ "board", "info" ],
+				"service": [ "list" ],
+				"rc": [ "list" ]
+			},
+			"uci": [ "daeuniverse" ],
+			"file": {
+				"/etc/daeuniverse/honk/config.dae": [ "read" ],
+				"/etc/daeuniverse/honk/config.d/dns.dae": [ "read" ],
+				"/etc/daeuniverse/honk/config.d/node.dae": [ "read" ],
+				"/etc/daeuniverse/honk/config.d/route.dae": [ "read" ],
+				"/etc/daeuniverse/honk/config.d/api.dae": [ "read" ],
+				"/etc/daeuniverse/dae/config.dae": [ "read" ],
+				"/etc/daeuniverse/dae/config.d/dns.dae": [ "read" ],
+				"/etc/daeuniverse/dae/config.d/node.dae": [ "read" ],
+				"/etc/daeuniverse/dae/config.d/route.dae": [ "read" ],
+				"/var/log/daeuniverse/honk.log": [ "read" ],
+				"/var/log/daeuniverse/dae.log": [ "read" ],
+				"/etc/init.d/daeuniverse hot_reload": [ "exec" ],
+				"/etc/init.d/daeuniverse restart": [ "exec" ],
+				"/usr/libexec/daeuniverse-status": [ "exec" ],
+				"/usr/libexec/daeuniverse-native-api-probe": [ "exec" ],
+				"/tmp/daeuniverse-panel-progress.*": [ "read" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"rc": [ "init" ],
+				"uci": [ "apply", "confirm", "set" ]
+			},
+			"uci": [ "daeuniverse" ],
+			"file": {
+				"/etc/daeuniverse/honk/config.dae": [ "write" ],
+				"/etc/daeuniverse/honk/config.d/dns.dae": [ "write" ],
+				"/etc/daeuniverse/honk/config.d/node.dae": [ "write" ],
+				"/etc/daeuniverse/honk/config.d/route.dae": [ "write" ],
+				"/etc/daeuniverse/honk/config.d/api.dae": [ "write" ],
+				"/etc/daeuniverse/dae/config.dae": [ "write" ],
+				"/etc/daeuniverse/dae/config.d/dns.dae": [ "write" ],
+				"/etc/daeuniverse/dae/config.d/node.dae": [ "write" ],
+				"/etc/daeuniverse/dae/config.d/route.dae": [ "write" ],
+				"/usr/libexec/daeuniverse-panel-update": [ "exec" ]
+			}
+		}
+	}
+}

@@ -1,0 +1,79 @@
+#!/bin/sh
+# 首次安装迁移：把旧 luci-app-honk / luci-app-dae 的配置合入 daeuniverse 结构，并清理旧残留。
+# 落 /etc/daeuniverse/.migrated 标记，之后不再重复。
+
+if [ ! -e /etc/daeuniverse/.migrated ]; then
+	core="honk"
+	enabled="0"
+
+	# 旧 honk 启用 → 总开关启用 + core=honk
+	if [ -f /etc/config/honk ] && [ "$(uci -q get honk.config.enabled 2>/dev/null)" = "1" ]; then
+		enabled="1"
+		core="honk"
+	fi
+	# 旧 dae 启用 → 总开关启用 + core=dae（dae 优先）
+	if [ -f /etc/config/dae ] && [ "$(uci -q get dae.config.enabled 2>/dev/null)" = "1" ]; then
+		enabled="1"
+		core="dae"
+	fi
+
+	# 迁移配置内容：直接 mv（移动），目标已存在则退回 cp 合并；再把旧路径替换成新路径。
+	mkdir -p /etc/daeuniverse
+	if [ -d /etc/honk ]; then
+		if [ ! -e /etc/daeuniverse/honk ]; then
+			mv /etc/honk /etc/daeuniverse/honk 2>/dev/null || cp -a /etc/honk/. /etc/daeuniverse/honk/ 2>/dev/null || true
+		else
+			cp -a /etc/honk/. /etc/daeuniverse/honk/ 2>/dev/null || true
+		fi
+		find /etc/daeuniverse/honk -type f -name '*.dae' -exec sed -i \
+			-e "s#/etc/honk#/etc/daeuniverse/honk#g" \
+			-e "s#/var/log/honk#/var/log/daeuniverse#g" {} + 2>/dev/null || true
+	fi
+	if [ -d /etc/dae ]; then
+		if [ ! -e /etc/daeuniverse/dae ]; then
+			mv /etc/dae /etc/daeuniverse/dae 2>/dev/null || cp -a /etc/dae/. /etc/daeuniverse/dae/ 2>/dev/null || true
+		else
+			cp -a /etc/dae/. /etc/daeuniverse/dae/ 2>/dev/null || true
+		fi
+		find /etc/daeuniverse/dae -type f -name '*.dae' -exec sed -i \
+			-e "s#/etc/dae#/etc/daeuniverse/dae#g" \
+			-e "s#/var/log/dae#/var/log/daeuniverse#g" {} + 2>/dev/null || true
+	fi
+
+	# 迁移 doona 面板：旧面板在 /usr/share/honk/doona，移到 /etc/daeuniverse/doona。
+	if [ -d /usr/share/honk/doona ] && [ ! -e /etc/daeuniverse/doona ]; then
+		mkdir -p /etc/daeuniverse
+		mv /usr/share/honk/doona /etc/daeuniverse/doona 2>/dev/null || \
+			cp -a /usr/share/honk/doona /etc/daeuniverse/doona 2>/dev/null || true
+	fi
+	# 替换 api.dae 的 ui 字段路径（/usr/share/honk/doona → /etc/daeuniverse/doona）
+	if [ -f /etc/daeuniverse/honk/config.d/api.dae ]; then
+		sed -i "s#/usr/share/honk/doona#/etc/daeuniverse/doona#g" /etc/daeuniverse/honk/config.d/api.dae 2>/dev/null || true
+	fi
+
+	# 设置新结构（单 section）
+	uci -q set daeuniverse.config=daeuniverse
+	uci -q set daeuniverse.config.enabled="$enabled"
+	uci -q set daeuniverse.config.core="$core"
+	uci -q commit daeuniverse
+
+	# 停旧服务并禁用：旧 init.d/honk、init.d/dae 与新 daeuniverse 服务会各起一个核心、
+	# 抢同一个 dae0/TPROXY（双进程）。迁移后旧服务不再需要。
+	for svc in honk dae; do
+		if [ -x /etc/init.d/$svc ]; then
+			/etc/init.d/$svc stop 2>/dev/null || true
+			/etc/init.d/$svc disable 2>/dev/null || true
+		fi
+	done
+
+	# 清理旧残留：配置目录已 mv（cp 回退时此处兜底清）、旧 UCI 已合入、geo 软链目录已废。
+	rm -rf /etc/honk /etc/dae 2>/dev/null || true
+	rm -f /etc/config/honk /etc/config/dae 2>/dev/null || true
+	rm -rf /usr/share/honk /usr/share/dae 2>/dev/null || true
+
+	touch /etc/daeuniverse/.migrated
+fi
+
+rm -rf /tmp/luci-*
+
+exit 0

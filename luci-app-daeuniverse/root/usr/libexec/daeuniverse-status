@@ -1,0 +1,48 @@
+#!/bin/sh
+# 输出当前激活引擎的运行状态与内存占用（一行 JSON：{running, engine, memory_kb}），
+# 供状态卡片轮询。激活引擎取自 /etc/config/daeuniverse 的 config.core。
+
+core="$(uci -q get daeuniverse.config.core 2>/dev/null)"
+[ -n "$core" ] || core="honk"
+
+case "$core" in
+	honk) proc_name="honk-core" ;;
+	dae)  proc_name="dae" ;;
+	*)    proc_name="honk-core" ;;
+esac
+
+pid=""
+
+for dir in /proc/[0-9]*; do
+	[ -r "$dir/comm" ] || continue
+
+	comm=""
+	read -r comm < "$dir/comm" 2>/dev/null
+
+	if [ "$comm" = "$proc_name" ]; then
+		pid="${dir#/proc/}"
+		break
+	fi
+done
+
+if [ -z "$pid" ]; then
+	printf '{"running":false,"engine":"%s"}\n' "$core"
+	exit 0
+fi
+
+mem=""
+
+if [ -r "/proc/$pid/status" ]; then
+	while read -r key value rest; do
+		if [ "$key" = "VmRSS:" ]; then
+			mem="$value"
+			break
+		fi
+	done < "/proc/$pid/status"
+fi
+
+if [ -n "$mem" ]; then
+	printf '{"running":true,"engine":"%s","pid":%s,"memory_kb":%s}\n' "$core" "$pid" "$mem"
+else
+	printf '{"running":true,"engine":"%s","pid":%s}\n' "$core" "$pid"
+fi

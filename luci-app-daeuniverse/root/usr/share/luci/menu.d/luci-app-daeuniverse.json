@@ -1,0 +1,42 @@
+{
+	"admin/services/daeuniverse": {
+		"title": "DAE Universe",
+		"order": -1,
+		"action": {
+			"type": "firstchild"
+		},
+		"depends": {
+			"acl": [ "luci-app-daeuniverse" ],
+			"fs": {
+				"/etc/init.d/daeuniverse": "executable"
+			},
+			"uci": {
+				"daeuniverse": true
+			}
+		}
+	},
+	"admin/services/daeuniverse/general": {
+		"title": "General Settings",
+		"order": 10,
+		"action": {
+			"type": "view",
+			"path": "daeuniverse/general"
+		}
+	},
+	"admin/services/daeuniverse/log": {
+		"title": "Logs",
+		"order": 20,
+		"action": {
+			"type": "view",
+			"path": "daeuniverse/log"
+		}
+	},
+	"admin/services/daeuniverse/panel": {
+		"title": "Panel",
+		"order": 30,
+		"action": {
+			"type": "view",
+			"path": "daeuniverse/panel"
+		}
+	}
+}
