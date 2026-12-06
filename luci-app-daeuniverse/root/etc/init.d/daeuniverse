@@ -7,6 +7,26 @@ STOP=10
 extra_command "hot_reload" "Hot-reload service"
 
 CONF="daeuniverse"
+# ---- DNS 状态机：honk 停→公共 DNS；honk 起→5335 ----
+set_dns_upstream() {
+    local mode="$1" mark=/tmp/daeuniverse.reloading
+    if [ -e "$mark" ]; then
+        [ -n "$(find "$mark" -mmin -2 2>/dev/null)" ] && return 0
+        rm -f "$mark"
+    fi
+    uci -q delete dhcp.@dnsmasq[0].server 2>/dev/null
+    if [ "$mode" = "honk" ]; then
+        uci add_list dhcp.@dnsmasq[0].server='127.0.0.1#5335'
+        uci set dhcp.@dnsmasq[0].noresolv='1'
+    else
+        uci add_list dhcp.@dnsmasq[0].server='223.5.5.5'
+        uci add_list dhcp.@dnsmasq[0].server='119.29.29.29'
+        uci -q delete dhcp.@dnsmasq[0].noresolv 2>/dev/null
+    fi
+    uci commit dhcp
+    /etc/init.d/dnsmasq restart >/dev/null 2>&1
+}
+
 
 # ---- honk 引擎 ----
 HONK_PROG="/usr/bin/honk-core"
@@ -59,6 +79,7 @@ rotate_log() {
 start_honk() {
     local config_file
 
+    set_dns_upstream honk
     rotate_log
 
     config_file="/etc/daeuniverse/honk/config.dae"
@@ -130,6 +151,7 @@ stop_service() {
     config_load "$CONF"
     config_get core "config" "core" "honk"
 
+    [ "$core" = "honk" ] && set_dns_upstream public
     [ "$core" = "dae" ] && rm -f "$DAE_LOG_FILE" 2>/dev/null || true
 }
 
@@ -144,8 +166,11 @@ service_stopped() {
 
 reload_service() {
     # 必须 stop+start：stop 会摘掉 config.change 触发器（procd_kill→ubus service delete），靠 start 挂回；只 stop 则「再勾选」起不来。
+    # reload 期间屏蔽 DNS 切换，避免两次 dnsmasq 重启 + 明文窗口抖动。
+    touch /tmp/daeuniverse.reloading
     stop
     start
+    rm -f /tmp/daeuniverse.reloading
 }
 
 service_triggers() {
