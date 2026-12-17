@@ -50,7 +50,7 @@ function pathOf(key, eng) {
 	var e = eng || engine();
 
 	switch (key) {
-	case 'config': return '/etc/daeuniverse/' + e + '/config.dae';
+	case 'config': return '/etc/daeuniverse/' + e + '/config.d/global.dae';
 	case 'dns': return '/etc/daeuniverse/' + e + '/config.d/dns.dae';
 	case 'node': return '/etc/daeuniverse/' + e + '/config.d/node.dae';
 	case 'route': return '/etc/daeuniverse/' + e + '/config.d/route.dae';

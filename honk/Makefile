@@ -85,6 +85,7 @@ define Package/honk/install
 	$(INSTALL_CONF) $(CURDIR)/files/config.d/node.dae $(1)/etc/daeuniverse/honk/config.d/node.dae
 	$(INSTALL_CONF) $(CURDIR)/files/config.d/route.dae $(1)/etc/daeuniverse/honk/config.d/route.dae
 	$(INSTALL_CONF) $(CURDIR)/files/config.d/dns.dae $(1)/etc/daeuniverse/honk/config.d/dns.dae
+	$(INSTALL_CONF) $(CURDIR)/files/config.d/global.dae $(1)/etc/daeuniverse/honk/config.d/global.dae
 	# native_api 配置参考（随包附带，enabled: false 保持不启动；conffile ⇒ 升级不会覆盖用户改动）
 	$(INSTALL_CONF) $(CURDIR)/files/config.d/api.dae $(1)/etc/daeuniverse/honk/config.d/api.dae
 

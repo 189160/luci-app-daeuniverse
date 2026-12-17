@@ -35,6 +35,13 @@
 #         #                              #   只有监听凭据值会被遮蔽。此字段解析后即被丢弃。
 #         # writable_includes: 'x.dae'   # 既不授权也不限制；能改哪些源只看 config_write + 逐源可写性
 #     }
+#     # 实验性功能（cache-file）；clash-api 需 clash-api feature，本仓库编译时未启用
+#     cache_file {
+#         enabled: true
+#         path: 'cache.db'
+#         store_fakeip: false
+#         store_dns: false
+#     }
 # }
 #
 # 提示：allowed_hosts 只写对外域名时，本机探测会因 Host 校验被拒，面板会显示「本机探测无响应」；

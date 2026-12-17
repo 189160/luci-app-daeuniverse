@@ -68,6 +68,7 @@ define Package/dae/install
 	$(INSTALL_CONF) $(CURDIR)/files/config.d/dns.dae $(1)/etc/daeuniverse/dae/config.d/dns.dae
 	$(INSTALL_CONF) $(CURDIR)/files/config.d/node.dae $(1)/etc/daeuniverse/dae/config.d/node.dae
 	$(INSTALL_CONF) $(CURDIR)/files/config.d/route.dae $(1)/etc/daeuniverse/dae/config.d/route.dae
+	$(INSTALL_CONF) $(CURDIR)/files/config.d/global.dae $(1)/etc/daeuniverse/dae/config.d/global.dae
 endef
 
 $(eval $(call BuildPackage,dae))

@@ -14,10 +14,12 @@
 				"/etc/daeuniverse/honk/config.d/node.dae": [ "read" ],
 				"/etc/daeuniverse/honk/config.d/route.dae": [ "read" ],
 				"/etc/daeuniverse/honk/config.d/api.dae": [ "read" ],
+				"/etc/daeuniverse/honk/config.d/global.dae": [ "read" ],
 				"/etc/daeuniverse/dae/config.dae": [ "read" ],
 				"/etc/daeuniverse/dae/config.d/dns.dae": [ "read" ],
 				"/etc/daeuniverse/dae/config.d/node.dae": [ "read" ],
 				"/etc/daeuniverse/dae/config.d/route.dae": [ "read" ],
+				"/etc/daeuniverse/dae/config.d/global.dae": [ "read" ],
 				"/var/log/daeuniverse/honk.log": [ "read" ],
 				"/var/log/daeuniverse/dae.log": [ "read" ],
 				"/etc/init.d/daeuniverse hot_reload": [ "exec" ],
@@ -39,10 +41,12 @@
 				"/etc/daeuniverse/honk/config.d/node.dae": [ "write" ],
 				"/etc/daeuniverse/honk/config.d/route.dae": [ "write" ],
 				"/etc/daeuniverse/honk/config.d/api.dae": [ "write" ],
+				"/etc/daeuniverse/honk/config.d/global.dae": [ "write" ],
 				"/etc/daeuniverse/dae/config.dae": [ "write" ],
 				"/etc/daeuniverse/dae/config.d/dns.dae": [ "write" ],
 				"/etc/daeuniverse/dae/config.d/node.dae": [ "write" ],
 				"/etc/daeuniverse/dae/config.d/route.dae": [ "write" ],
+				"/etc/daeuniverse/dae/config.d/global.dae": [ "write" ],
 				"/usr/libexec/daeuniverse-panel-update": [ "exec" ]
 			}
 		}

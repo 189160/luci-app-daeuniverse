@@ -40,22 +40,18 @@ uci commit daeuniverse
 
 ```text
 /etc/config/daeuniverse
-  config main
+  config daeuniverse 'config'
       option enabled '0'          # 总开关：0 = 完全不跑引擎
-      option engine 'honk'        # 激活引擎：honk | dae（单选，天然互斥）
-  config honk
-      option config_path '/etc/daeuniverse/honk'
-  config dae
-      option config_path '/etc/daeuniverse/dae'
+      option core 'honk'          # 激活引擎：honk | dae（单选，天然互斥）
 
 /etc/daeuniverse/
 ├── honk/
-│   ├── config.dae                # 主配置
-│   ├── config.d/{api,dns,node,route}.dae
+│   ├── config.dae                # 入口，只含 include
+│   ├── config.d/{api,dns,global,node,route}.dae
 │   └── state/                    # 运行状态
 └── dae/
-    ├── config.dae                # 主配置
-    └── config.d/{dns,node,route}.dae
+    ├── config.dae                # 入口，只含 include
+    └── config.d/{dns,global,node,route}.dae
 ```
 
 日志：`/var/log/daeuniverse/honk.log`、`/var/log/daeuniverse/dae.log`。Doona 面板静态资源位于 `/etc/daeuniverse/doona/`（honk 引擎）。
