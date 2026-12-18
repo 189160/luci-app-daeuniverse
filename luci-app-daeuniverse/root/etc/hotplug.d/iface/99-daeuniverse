@@ -35,7 +35,6 @@ if [ -z "$LAN_IF" ] || [ "$LAN_IF" = "auto" ] || [ ! -e "/sys/class/net/$LAN_IF"
     . /lib/functions/network.sh
     network_flush_cache
     network_get_device LAN_IF lan 2>/dev/null
-    [ -z "$LAN_IF" ] && LAN_IF="br-lan"
 fi
 
 case "$WAN_IF" in
