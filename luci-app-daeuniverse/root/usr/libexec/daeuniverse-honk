@@ -1,0 +1,386 @@
+#!/bin/sh
+# daeuniverse 的 honk 实例监督器与 dnsmasq 上游状态切换（供 init 脚本与 procd 调用）。
+#
+#   dns <honk|public>  把 dnsmasq 上游幂等切到 127.0.0.1#5335 或公共 DNS
+#   run                procd 实例命令：拉起 honk-core，按「子进程存活 + 5335 监听稳定」切换 DNS
+#
+# reload 期间不抖动：init 的 reload_service 通过环境变量 DAEUNIVERSE_RELOAD_START=1 通知
+# 新实例跳过启动阶段的 public 切换；停止路径的 public 回退由 init 的 stop_service 负责。
+
+HONK_PROG="/usr/bin/honk-core"
+HONK_CONFIG="/etc/daeuniverse/honk/config.dae"
+HONK_CONF_DIR="/etc/daeuniverse/honk/config.d"
+LISTEN_PORT=5335
+# 连续监听多久视为就绪（可环境变量覆盖，便于测试）
+SETTLE_SECONDS="${SETTLE_SECONDS:-3}"
+DNS_STATE="/tmp/daeuniverse.dns_state"
+
+log() {
+    if command -v logger >/dev/null 2>&1; then
+        logger -t daeuniverse-honk "$*" 2>/dev/null || echo "daeuniverse-honk: $*" >&2
+    else
+        echo "daeuniverse-honk: $*" >&2
+    fi
+}
+
+# 写 DNS 状态文件（写入失败不阻断主流程）。
+dns_state_write() {
+    printf '%s\n' "$1" > "$DNS_STATE" 2>/dev/null || true
+}
+
+# dnsmasq 上游 server 列表归一化：空白分隔 → 去空、排序、单空格拼接。
+# 参数带引号按空白拆（不交给 shell 做 glob 展开，server 里的 * / ? 原样保留）。
+norm_servers() {
+    printf '%s\n' "$1" | tr ' \t' '\n\n' | sed '/^[[:space:]]*$/d' | LC_ALL=C sort | tr '\n' ' ' | sed 's/[[:space:]]*$//'
+}
+
+# 幂等切换 dnsmasq 上游：
+#   honk   → server = 127.0.0.1#5335，noresolv = 1
+#   public → server = 223.5.5.5 + 119.29.29.29，noresolv 为空/0
+# 当前状态与目标一致时不写 uci、不重启 dnsmasq。
+# 状态文件 /tmp/daeuniverse.dns_state 记录已生效的目标或 failed：
+#   uci 已是目标但状态为 failed 时补一次 dnsmasq restart（让 watcher 的失败重试真正落地）；
+#   任何 uci 写 / commit / restart 失败都写 failed 并返回非 0。
+dns_switch() {
+    local mode cur_servers cur_sorted cur_noresolv state matched uci_ok
+
+    mode="$1"
+    case "$mode" in
+    honk|public) ;;
+    *)
+        echo "usage: $0 dns <honk|public>" >&2
+        return 1
+        ;;
+    esac
+
+    cur_servers="$(uci -q get 'dhcp.@dnsmasq[0].server' 2>/dev/null)"
+    cur_sorted="$(norm_servers "$cur_servers")"
+    cur_noresolv="$(uci -q get 'dhcp.@dnsmasq[0].noresolv' 2>/dev/null)"
+    state="$(cat "$DNS_STATE" 2>/dev/null)"
+
+    matched=0
+    if [ "$mode" = "honk" ]; then
+        [ "$cur_sorted" = "127.0.0.1#5335" ] && [ "$cur_noresolv" = "1" ] && matched=1
+    else
+        if [ "$cur_sorted" = "119.29.29.29 223.5.5.5" ]; then
+            case "$cur_noresolv" in
+            ""|"0") matched=1 ;;
+            esac
+        fi
+    fi
+
+    # uci 已等于目标：通常视为已生效；状态为 failed 说明上次 uci 写成了但 dnsmasq 未成功读入，
+    # 这里补一次 restart 后再上报结果。
+    if [ "$matched" = "1" ]; then
+        if [ "$state" != "failed" ]; then
+            return 0
+        fi
+        if /etc/init.d/dnsmasq restart >/dev/null 2>&1; then
+            dns_state_write "$mode"
+            log "dnsmasq upstream switched to $mode"
+            return 0
+        fi
+        log "dnsmasq restart failed while applying $mode"
+        return 1
+    fi
+
+    uci -q delete 'dhcp.@dnsmasq[0].server' 2>/dev/null || true
+
+    uci_ok=1
+    if [ "$mode" = "honk" ]; then
+        uci add_list 'dhcp.@dnsmasq[0].server=127.0.0.1#5335' || uci_ok=0
+        [ "$uci_ok" = 1 ] && { uci set 'dhcp.@dnsmasq[0].noresolv=1' || uci_ok=0; }
+    else
+        uci add_list 'dhcp.@dnsmasq[0].server=223.5.5.5' || uci_ok=0
+        [ "$uci_ok" = 1 ] && { uci add_list 'dhcp.@dnsmasq[0].server=119.29.29.29' || uci_ok=0; }
+        uci -q delete 'dhcp.@dnsmasq[0].noresolv' 2>/dev/null || true
+    fi
+    [ "$uci_ok" = 1 ] && { uci commit dhcp || uci_ok=0; }
+    if [ "$uci_ok" != "1" ]; then
+        dns_state_write failed
+        log "dnsmasq upstream switch to $mode failed (uci)"
+        return 1
+    fi
+
+    if ! /etc/init.d/dnsmasq restart >/dev/null 2>&1; then
+        dns_state_write failed
+        log "dnsmasq restart failed while switching to $mode"
+        return 1
+    fi
+
+    dns_state_write "$mode"
+    log "dnsmasq upstream switched to $mode"
+    return 0
+}
+
+# 解析 honk 配置顶层的 datapath 后端（xdp / tun / tc）。
+# 读取 config.dae 与 config.d/*.dae；按引号感知扫描 —— 引号内的 # 与花括号不作注释/层级，
+# 双引号内支持反斜杠转义，引号串整体作为一个普通 token（不参与关键字匹配）。
+# 按花括号层级找顶层 datapath 块，取块内第一个 xdp / tun / tc 子块；支持单行、跨行与多文件。
+# 未声明或块内为空按 tc。
+read_datapath() {
+    {
+        [ -r "$HONK_CONFIG" ] && cat "$HONK_CONFIG"
+        for f in "$HONK_CONF_DIR"/*.dae; do
+            [ -r "$f" ] && cat "$f"
+        done
+    } | awk '
+        function flush(   t) {
+            if (tok == "") { tokq = 0; return }
+            t = tok
+            tok = ""
+            sub(/:$/, "", t)
+            if (t == "") { tokq = 0; return }
+            if (tokq == 1) t = "\001" t
+            tokq = 0
+            prev = t
+        }
+        function brace(c) {
+            if (c == "{") {
+                if (depth == 0 && prev == "datapath" && dpdepth == 0 && res == "")
+                    dpdepth = 1
+                depth++
+                if (dpdepth > 0 && depth == dpdepth + 1 && res == "" &&
+                    (prev == "xdp" || prev == "tun" || prev == "tc"))
+                    res = prev
+            } else {
+                if (dpdepth > 0 && depth == dpdepth)
+                    dpdepth = 0
+                if (depth > 0) depth--
+            }
+        }
+        BEGIN { depth = 0; dpdepth = 0; prev = ""; res = ""; q = 0; esc = 0; tok = ""; tokq = 0 }
+        {
+            line = $0
+            n = length(line)
+            for (i = 1; i <= n; i++) {
+                c = substr(line, i, 1)
+                if (q == 2) {
+                    if (esc) { esc = 0; tok = tok c; continue }
+                    if (c == "\\") { esc = 1; tok = tok c; continue }
+                    if (c == "\"") { q = 0; continue }
+                    tok = tok c
+                    continue
+                }
+                if (q == 1) {
+                    if (c == "\047") { q = 0; continue }
+                    tok = tok c
+                    continue
+                }
+                if (c == "#") break
+                if (c == "\"") { q = 2; tokq = 1; continue }
+                if (c == "\047") { q = 1; tokq = 1; continue }
+                if (c == "{" || c == "}" || c == " " || c == "\t" || c == "\r") {
+                    flush()
+                    if (c == "{" || c == "}") brace(c)
+                    continue
+                }
+                tok = tok c
+            }
+            flush()
+        }
+        END {
+            if (res == "") res = "tc"
+            print res
+        }'
+}
+
+# 5335 是否在监听：UDP 看 local_address 端口已绑定；TCP 要求 state 0A（LISTEN）。
+# 端口在 /proc/net/* 里是 4 位大写十六进制。
+listening_5335() {
+    local hex f
+
+    hex="$(printf '%04X' "$LISTEN_PORT")"
+
+    for f in /proc/net/udp /proc/net/udp6; do
+        [ -r "$f" ] || continue
+        awk -v h="$hex" 'NR > 1 { n = split($2, a, ":"); if (toupper(a[n]) == h) found = 1 } END { exit(found ? 0 : 1) }' "$f" && return 0
+    done
+
+    for f in /proc/net/tcp /proc/net/tcp6; do
+        [ -r "$f" ] || continue
+        awk -v h="$hex" 'NR > 1 { n = split($2, a, ":"); if (toupper(a[n]) == h && toupper($4) == "0A") found = 1 } END { exit(found ? 0 : 1) }' "$f" && return 0
+    done
+
+    return 1
+}
+
+# 是否有该地址族的「可路由」全局地址：
+#   IPv4：scope global 的 inet 地址任意一条即算。
+#   IPv6：排除 ULA（fc00::/7，fc/fd 开头）与 link-local（fe80::/10，fe8..feb 开头）——
+#         OpenWrt 默认 LAN 的 ULA 也是 scope global；若把它算作启用 IPv6，IPv4-only 的 WAN 上
+#         route_ready 会无限等待永不出现的 IPv6 默认路由，honk-core 永远起不来。
+has_global_addr() {
+    case "$1" in
+    4)
+        ip -4 addr show scope global 2>/dev/null \
+            | awk '{ for (i = 1; i <= NF; i++) if ($i == "inet") found = 1 } END { exit(found ? 0 : 1) }'
+        ;;
+    6)
+        ip -6 addr show scope global 2>/dev/null \
+            | awk '{
+                for (i = 1; i <= NF; i++)
+                    if ($i == "inet6") {
+                        a = $(i + 1)
+                        sub(/\/.*/, "", a)
+                        a = tolower(a)
+                        if (a !~ /^(fc|fd|fe8|fe9|fea|feb)/) found = 1
+                    }
+            } END { exit(found ? 0 : 1) }'
+        ;;
+    *)
+        return 1
+        ;;
+    esac
+}
+
+# 默认路由：要求行首是 default via / default dev，排除源特定路由（default from ...）。
+has_default_route() {
+    ip -"$1" route show default 2>/dev/null | grep -qE '^default (via|dev) '
+}
+
+# 就绪条件：对每个「有 scope global 地址」的地址族，都要求存在默认路由。
+route_ready() {
+    if has_global_addr 4 && ! has_default_route 4; then
+        return 1
+    fi
+    if has_global_addr 6 && ! has_default_route 6; then
+        return 1
+    fi
+    return 0
+}
+
+# 跨函数 / 跨子 shell 共享的运行态用全局变量：trap 处理器与后台 watcher 都能看到。
+RUN_STOPPING=0
+RUN_CHILD=""
+RUN_WATCHER=""
+
+on_term() {
+    RUN_STOPPING=1
+    [ -n "$RUN_CHILD" ] && kill -TERM "$RUN_CHILD" 2>/dev/null
+    [ -n "$RUN_WATCHER" ] && kill -TERM "$RUN_WATCHER" 2>/dev/null
+    return 0
+}
+
+run() {
+    backend=""
+
+    RUN_STOPPING=0
+    RUN_CHILD=""
+    RUN_WATCHER=""
+
+    trap on_term TERM INT
+
+    backend="$(read_datapath)"
+
+    # 启动阶段先置公共 DNS；reload 触发的新实例保持当前上游（避免 5335 → public → 5335 抖动）。
+    # 例外：reload 时后端为 xdp/tun 且默认路由尚未就绪 —— 接下来要等待路由，先把 DNS 落回公共，
+    # 避免长时间停在无人监听的 5335。
+    if [ "${DAEUNIVERSE_RELOAD_START:-0}" = "1" ]; then
+        if { [ "$backend" = "xdp" ] || [ "$backend" = "tun" ]; } && ! route_ready; then
+            log "reload start while waiting for default route (datapath=$backend): falling back to public DNS"
+            dns_switch public || true
+        else
+            log "reload start: keeping current dnsmasq upstream"
+        fi
+    else
+        dns_switch public || true
+    fi
+
+    log "honk-core starting (datapath=$backend)"
+
+    # XDP / TUN：START=96 时 PPPoE 的默认路由可能还没就绪，等它出现再拉起核心。
+    # TC 不依赖默认路由，直接起，避免阻塞开机。
+    if [ "$backend" = "xdp" ] || [ "$backend" = "tun" ]; then
+        if ! route_ready; then
+            log "waiting for default route before starting honk-core (datapath=$backend)"
+            while :; do
+                [ "$RUN_STOPPING" = "1" ] && return 0
+                if route_ready; then
+                    log "default route ready (datapath=$backend)"
+                    break
+                fi
+                sleep 1
+            done
+        fi
+    fi
+
+    [ "$RUN_STOPPING" = "1" ] && return 0
+
+    "$HONK_PROG" --config "$HONK_CONFIG" &
+    RUN_CHILD=$!
+    log "honk-core spawned (pid=$RUN_CHILD)"
+
+    # 就绪 watcher：子进程存活且 5335 监听连续稳定 SETTLE_SECONDS 秒后切到 5335；
+    # 切换失败时记一次日志并每秒重试，直到成功或子进程退出。
+    (
+        trap 'exit 0' TERM INT
+        ok=0
+        logged=0
+        while kill -0 "$RUN_CHILD" 2>/dev/null; do
+            if listening_5335; then
+                ok=$((ok + 1))
+                if [ "$ok" -ge "$SETTLE_SECONDS" ]; then
+                    dns_switch honk
+                    r=$?
+                    if [ "$r" -eq 0 ]; then
+                        exit 0
+                    fi
+                    if [ "$logged" -eq 0 ]; then
+                        log "dnsmasq upstream switch failed (rc=$r), retrying until honk-core exits"
+                        logged=1
+                    fi
+                fi
+            else
+                ok=0
+            fi
+            sleep 1
+        done
+        exit 0
+    ) &
+    RUN_WATCHER=$!
+
+    # 父进程阻塞 wait 及时回收子进程（避免 zombie 让 watcher 的 kill -0 误判存活）；
+    # 被信号打断时 wait 返回 >128 而子进程可能还在，继续等它真正退出。
+    rc=0
+    while :; do
+        wait "$RUN_CHILD"
+        rc=$?
+        if kill -0 "$RUN_CHILD" 2>/dev/null; then
+            continue
+        fi
+        break
+    done
+
+    if [ -n "$RUN_WATCHER" ]; then
+        kill -TERM "$RUN_WATCHER" 2>/dev/null
+        wait "$RUN_WATCHER" 2>/dev/null
+        RUN_WATCHER=""
+    fi
+
+    # 停止语义：DNS 回退交给 init 的 stop_service，这里不重复切、直接正常退出。
+    if [ "$RUN_STOPPING" = "1" ]; then
+        exit 0
+    fi
+
+    # 子进程异常退出（崩溃 / 启动失败）：回退公共 DNS，再以子进程退出码退出，
+    # 让 procd 按现有 respawn 重试。
+    log "honk-core exited (rc=$rc), falling back to public DNS"
+    dns_switch public || true
+    exit "$rc"
+}
+
+case "$1" in
+dns)
+    dns_switch "$2"
+    exit $?
+    ;;
+run)
+    run
+    exit $?
+    ;;
+*)
+    echo "usage: $0 dns <honk|public> | run" >&2
+    exit 1
+    ;;
+esac

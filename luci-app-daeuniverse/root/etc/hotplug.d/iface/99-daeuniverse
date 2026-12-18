@@ -31,7 +31,12 @@ conf_get() {
 
 WAN_IF="$(conf_get wan_interface)"
 LAN_IF="$(conf_get lan_interface)"
-[ -z "$LAN_IF" ] || [ "$LAN_IF" = "auto" ] && LAN_IF="br-lan"
+if [ -z "$LAN_IF" ] || [ "$LAN_IF" = "auto" ] || [ ! -e "/sys/class/net/$LAN_IF" ]; then
+    . /lib/functions/network.sh
+    network_flush_cache
+    network_get_device LAN_IF lan 2>/dev/null
+    [ -z "$LAN_IF" ] && LAN_IF="br-lan"
+fi
 
 case "$WAN_IF" in
 "" | auto)

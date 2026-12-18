@@ -7,25 +7,7 @@ STOP=10
 extra_command "hot_reload" "Hot-reload service"
 
 CONF="daeuniverse"
-# ---- DNS 状态机：honk 停→公共 DNS；honk 起→5335 ----
-set_dns_upstream() {
-    local mode="$1" mark=/tmp/daeuniverse.reloading
-    if [ -e "$mark" ]; then
-        [ -n "$(find "$mark" -mmin -2 2>/dev/null)" ] && return 0
-        rm -f "$mark"
-    fi
-    uci -q delete dhcp.@dnsmasq[0].server 2>/dev/null
-    if [ "$mode" = "honk" ]; then
-        uci add_list dhcp.@dnsmasq[0].server='127.0.0.1#5335'
-        uci set dhcp.@dnsmasq[0].noresolv='1'
-    else
-        uci add_list dhcp.@dnsmasq[0].server='223.5.5.5'
-        uci add_list dhcp.@dnsmasq[0].server='119.29.29.29'
-        uci -q delete dhcp.@dnsmasq[0].noresolv 2>/dev/null
-    fi
-    uci commit dhcp
-    /etc/init.d/dnsmasq restart >/dev/null 2>&1
-}
+# DNS 上游状态机由 /usr/libexec/daeuniverse-honk 承担（honk 实例的 wrapper 与 stop_service 调用）。
 
 
 # ---- honk 引擎 ----
@@ -77,18 +59,18 @@ rotate_log() {
 }
 
 start_honk() {
-    local config_file
+    local env_list
 
-    set_dns_upstream honk
     rotate_log
-
-    config_file="/etc/daeuniverse/honk/config.dae"
 
     harden_conf_perms
 
+    env_list="DAE_LOCATION_ASSET=/usr/share/v2ray"
+    [ "${RELOADING:-0}" = "1" ] && env_list="$env_list DAEUNIVERSE_RELOAD_START=1"
+
     procd_open_instance "$CONF"
-    procd_set_param env DAE_LOCATION_ASSET="/usr/share/v2ray"
-    procd_set_param command "$HONK_PROG" --config "$config_file"
+    procd_set_param env $env_list
+    procd_set_param command "/usr/libexec/daeuniverse-honk" "run"
     procd_set_param limits core="unlimited"
     procd_set_param limits nofile="1000000 1000000"
     procd_set_param term_timeout 8
@@ -151,7 +133,7 @@ stop_service() {
     config_load "$CONF"
     config_get core "config" "core" "honk"
 
-    [ "$core" = "honk" ] && set_dns_upstream public
+    [ "$core" = "honk" ] && [ "${RELOADING:-0}" != "1" ] && /usr/libexec/daeuniverse-honk dns public || true
     [ "$core" = "dae" ] && rm -f "$DAE_LOG_FILE" 2>/dev/null || true
 }
 
@@ -162,15 +144,26 @@ service_stopped() {
     config_get core "config" "core" "honk"
 
     [ "$core" = "honk" ] && cleanup_netns
+    # 非 reload 的停止收尾再幂等补一次 public（兜住 stop 与 watcher 的竞态）；reload 期间跳过。
+    [ "$core" = "honk" ] && [ "${RELOADING:-0}" != "1" ] && /usr/libexec/daeuniverse-honk dns public >/dev/null 2>&1 || true
 }
 
 reload_service() {
     # 必须 stop+start：stop 会摘掉 config.change 触发器（procd_kill→ubus service delete），靠 start 挂回；只 stop 则「再勾选」起不来。
-    # reload 期间屏蔽 DNS 切换，避免两次 dnsmasq 重启 + 明文窗口抖动。
-    touch /tmp/daeuniverse.reloading
+    # reload 期间用本 shell 变量屏蔽 DNS 切换（stop_service / service_stopped），
+    # 并以环境变量 DAEUNIVERSE_RELOAD_START=1 通知新实例跳过启动阶段的 public 切换。
+    RELOADING=1
     stop
     start
-    rm -f /tmp/daeuniverse.reloading
+    RELOADING=0
+
+    # reload 后发现配置为停用且仍是 honk 引擎：stop/start 均跳过了 DNS 切换，这里补回公共 DNS
+    config_load "$CONF"
+    config_get_bool _enabled "config" "enabled" "0"
+    config_get _core "config" "core" "honk"
+    if [ "$_enabled" -ne 1 ] && [ "$_core" = "honk" ]; then
+        /usr/libexec/daeuniverse-honk dns public >/dev/null 2>&1 || true
+    fi
 }
 
 service_triggers() {
