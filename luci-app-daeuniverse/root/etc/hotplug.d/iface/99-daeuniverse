@@ -29,18 +29,31 @@ conf_get() {
     | sed 's/#.*$//' | tr -d "\"' \t\r" | sed -n '$p' | cut -d, -f1
 }
 
+network_refresh() {
+    . /lib/functions/network.sh
+    network_flush_cache
+}
+
+# 取接口的全局 IPv6 地址（排除 link-local 与 ULA）；为空时回落 ubus 的 ipv6-address。
+addr6_of() {
+    local a
+    a=$(ip -o -6 addr show dev "$1" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | grep -Ev '^(fe80|f[cd])' | sed -n '1p')
+    if [ -z "$a" ]; then
+        a=$(ubus call "network.interface.$2" status 2>/dev/null | jsonfilter -e '@.ipv6-address[0].address')
+    fi
+    printf '%s' "$a"
+}
+
 WAN_IF="$(conf_get wan_interface)"
 LAN_IF="$(conf_get lan_interface)"
 if [ -z "$LAN_IF" ] || [ "$LAN_IF" = "auto" ] || [ ! -e "/sys/class/net/$LAN_IF" ]; then
-    . /lib/functions/network.sh
-    network_flush_cache
+    network_refresh
     network_get_device LAN_IF lan 2>/dev/null
 fi
 
 case "$WAN_IF" in
 "" | auto)
-    . /lib/functions/network.sh
-    network_flush_cache
+    network_refresh
     network_find_wan NET_IF
     network_get_device WAN_IF "$NET_IF" 2>/dev/null
     [ -z "$WAN_IF" ] && WAN_IF="$NET_IF"
@@ -68,10 +81,8 @@ echo "$my_gen" > "$DEBOUNCE_FILE"
         done
 
         WAN4=$(ip -o -4 addr show dev "$WAN_IF" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | sed -n '1p')
-        WAN6=$(ip -o -6 addr show dev "$WAN_IF" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | grep -Ev '^(fe80|f[cd])' | sed -n '1p')
-        [ -z "$WAN6" ] && WAN6=$(ubus call network.interface.wan6 status 2>/dev/null | jsonfilter -e '@.ipv6-address[0].address')
-        LAN6=$(ip -o -6 addr show dev "$LAN_IF" 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | grep -Ev '^(fe80|f[cd])' | sed -n '1p')
-        [ -z "$LAN6" ] && LAN6=$(ubus call network.interface.lan status 2>/dev/null | jsonfilter -e '@.ipv6-address[0].address')
+        WAN6=$(addr6_of "$WAN_IF" wan6)
+        LAN6=$(addr6_of "$LAN_IF" lan)
 
         # 地址取不到时 $WAN4/$WAN6/$LAN6 为空串，awk 保留原占位行 —— 不能写出 dip() 空条目。
         TMP=$(mktemp) || exit 0

@@ -59,17 +59,12 @@ rotate_log() {
 }
 
 start_honk() {
-    local env_list
-
     rotate_log
 
     harden_conf_perms
 
-    env_list="DAE_LOCATION_ASSET=/usr/share/v2ray"
-    [ "${RELOADING:-0}" = "1" ] && env_list="$env_list DAEUNIVERSE_RELOAD_START=1"
-
     procd_open_instance "$CONF"
-    procd_set_param env $env_list
+    procd_set_param env DAE_LOCATION_ASSET="/usr/share/v2ray"
     procd_set_param command "/usr/libexec/daeuniverse-honk" "run"
     procd_set_param limits core="unlimited"
     procd_set_param limits nofile="1000000 1000000"
@@ -151,16 +146,22 @@ service_stopped() {
 reload_service() {
     # 必须 stop+start：stop 会摘掉 config.change 触发器（procd_kill→ubus service delete），靠 start 挂回；只 stop 则「再勾选」起不来。
     # reload 期间用本 shell 变量屏蔽 DNS 切换（stop_service / service_stopped），
-    # 并以环境变量 DAEUNIVERSE_RELOAD_START=1 通知新实例跳过启动阶段的 public 切换。
+    # 并写一次性文件 /tmp/daeuniverse.reload_start 通知新实例跳过启动阶段的 public 切换
+    # （例外：xdp/tun 且默认路由未就绪时新实例会先落回 public 再等待；非 honk 或停用配置由下面清除标记）。
     RELOADING=1
+    : > /tmp/daeuniverse.reload_start
     stop
     start
-    RELOADING=0
 
-    # reload 后发现配置为停用且仍是 honk 引擎：stop/start 均跳过了 DNS 切换，这里补回公共 DNS
+    # reload 后发现配置为停用或不再是 honk 引擎：新实例不会消费标记，这里清掉以免影响后续启动
     config_load "$CONF"
     config_get_bool _enabled "config" "enabled" "0"
     config_get _core "config" "core" "honk"
+    if [ "$_enabled" -ne 1 ] || [ "$_core" != "honk" ]; then
+        rm -f /tmp/daeuniverse.reload_start
+    fi
+
+    # reload 后发现配置为停用且仍是 honk 引擎：stop/start 均跳过了 DNS 切换，这里补回公共 DNS
     if [ "$_enabled" -ne 1 ] && [ "$_core" = "honk" ]; then
         /usr/libexec/daeuniverse-honk dns public >/dev/null 2>&1 || true
     fi

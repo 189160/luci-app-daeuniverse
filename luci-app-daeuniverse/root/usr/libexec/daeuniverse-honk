@@ -1,19 +1,33 @@
 #!/bin/sh
 # daeuniverse 的 honk 实例监督器与 dnsmasq 上游状态切换（供 init 脚本与 procd 调用）。
 #
-#   dns <honk|public>  把 dnsmasq 上游幂等切到 127.0.0.1#5335 或公共 DNS
+#   dns <honk|public>  把 dnsmasq 上游幂等切到 127.0.0.1#<DNS 端口>（默认 5335）或公共 DNS
 #   run                procd 实例命令：拉起 honk-core，按「子进程存活 + 5335 监听稳定」切换 DNS
 #
-# reload 期间不抖动：init 的 reload_service 通过环境变量 DAEUNIVERSE_RELOAD_START=1 通知
-# 新实例跳过启动阶段的 public 切换；停止路径的 public 回退由 init 的 stop_service 负责。
+# reload 期间不抖动：init 的 reload_service 以一次性文件 /tmp/daeuniverse.reload_start 通知新实例
+# 跳过启动阶段的 public 切换；例外：xdp/tun 且默认路由未就绪时先落回 public 再等待。
+# 停止路径的 public 回退由 init 的 stop_service 负责。
 
 HONK_PROG="/usr/bin/honk-core"
 HONK_CONFIG="/etc/daeuniverse/honk/config.dae"
 HONK_CONF_DIR="/etc/daeuniverse/honk/config.d"
-LISTEN_PORT=5335
-# 连续监听多久视为就绪（可环境变量覆盖，便于测试）
+# 连续监听达到该轮数视为就绪（每轮约 1 秒，环境变量可覆盖，便于测试）
 SETTLE_SECONDS="${SETTLE_SECONDS:-3}"
-DNS_STATE="/tmp/daeuniverse.dns_state"
+# 等待默认路由时每多少秒记一次进度日志（0 = 不记）
+WAIT_LOG_SECONDS="${WAIT_LOG_SECONDS:-60}"
+DNS_FAILED="/tmp/daeuniverse.dns_failed"
+RELOAD_MARK="/tmp/daeuniverse.reload_start"
+
+TARGET_PUBLIC_1='223.5.5.5'
+TARGET_PUBLIC_2='119.29.29.29'
+TARGET_PUBLIC_SORTED="$TARGET_PUBLIC_2 $TARGET_PUBLIC_1"
+
+# ip 读取失败只在首次记一条 warning（fail-open 行为不变）
+IP_WARNED=0
+
+usage() {
+    echo "usage: $0 dns <honk|public> | run" >&2
+}
 
 log() {
     if command -v logger >/dev/null 2>&1; then
@@ -23,9 +37,21 @@ log() {
     fi
 }
 
-# 写 DNS 状态文件（写入失败不阻断主流程）。
-dns_state_write() {
-    printf '%s\n' "$1" > "$DNS_STATE" 2>/dev/null || true
+# 记录「上次切换未落地」的失败标记（写入失败不阻断主流程）。
+dns_fail() {
+    : > "$DNS_FAILED" 2>/dev/null || true
+    log "$1"
+    return 1
+}
+
+# 重启 dnsmasq 完成切换：成功清失败标记并记日志；失败走 dns_fail（返回 1）。
+restart_dnsmasq() {
+    if /etc/init.d/dnsmasq restart >/dev/null 2>&1; then
+        rm -f "$DNS_FAILED"
+        log "dnsmasq upstream switched to $1"
+        return 0
+    fi
+    dns_fail "$2"
 }
 
 # dnsmasq 上游 server 列表归一化：空白分隔 → 去空、排序、单空格拼接。
@@ -35,20 +61,19 @@ norm_servers() {
 }
 
 # 幂等切换 dnsmasq 上游：
-#   honk   → server = 127.0.0.1#5335，noresolv = 1
+#   honk   → server = 127.0.0.1#<DNS_PORT>（默认 5335），noresolv = 1
 #   public → server = 223.5.5.5 + 119.29.29.29，noresolv 为空/0
 # 当前状态与目标一致时不写 uci、不重启 dnsmasq。
-# 状态文件 /tmp/daeuniverse.dns_state 记录已生效的目标或 failed：
-#   uci 已是目标但状态为 failed 时补一次 dnsmasq restart（让 watcher 的失败重试真正落地）；
-#   任何 uci 写 / commit / restart 失败都写 failed 并返回非 0。
+# 失败标记 /tmp/daeuniverse.dns_failed：任何 uci 写 / commit / restart 失败都留下标记并返回非 0；
+#   uci 已是目标但标记仍在 ⇒ 补一次 dnsmasq restart（让 watcher 的失败重试真正落地），成功后清标记。
 dns_switch() {
-    local mode cur_servers cur_sorted cur_noresolv state matched uci_ok
+    local mode cur_servers cur_sorted cur_noresolv matched
 
     mode="$1"
     case "$mode" in
     honk|public) ;;
     *)
-        echo "usage: $0 dns <honk|public>" >&2
+        usage
         return 1
         ;;
     esac
@@ -56,61 +81,59 @@ dns_switch() {
     cur_servers="$(uci -q get 'dhcp.@dnsmasq[0].server' 2>/dev/null)"
     cur_sorted="$(norm_servers "$cur_servers")"
     cur_noresolv="$(uci -q get 'dhcp.@dnsmasq[0].noresolv' 2>/dev/null)"
-    state="$(cat "$DNS_STATE" 2>/dev/null)"
 
     matched=0
     if [ "$mode" = "honk" ]; then
-        [ "$cur_sorted" = "127.0.0.1#5335" ] && [ "$cur_noresolv" = "1" ] && matched=1
+        if [ "$cur_sorted" = "$TARGET_HONK" ] && [ "$cur_noresolv" = "1" ]; then
+            matched=1
+        fi
     else
-        if [ "$cur_sorted" = "119.29.29.29 223.5.5.5" ]; then
+        if [ "$cur_sorted" = "$TARGET_PUBLIC_SORTED" ]; then
             case "$cur_noresolv" in
             ""|"0") matched=1 ;;
             esac
         fi
     fi
 
-    # uci 已等于目标：通常视为已生效；状态为 failed 说明上次 uci 写成了但 dnsmasq 未成功读入，
-    # 这里补一次 restart 后再上报结果。
+    # uci 已等于目标：无失败标记说明上次已落地，直接返回；标记仍在说明上次 uci 写成了但 dnsmasq
+    # 未成功读入，补一次 restart 并按结果收尾。
     if [ "$matched" = "1" ]; then
-        if [ "$state" != "failed" ]; then
+        if [ ! -e "$DNS_FAILED" ]; then
             return 0
         fi
-        if /etc/init.d/dnsmasq restart >/dev/null 2>&1; then
-            dns_state_write "$mode"
-            log "dnsmasq upstream switched to $mode"
-            return 0
-        fi
-        log "dnsmasq restart failed while applying $mode"
-        return 1
+        restart_dnsmasq "$mode" "dnsmasq restart failed while applying $mode"
+        return $?
     fi
 
     uci -q delete 'dhcp.@dnsmasq[0].server' 2>/dev/null || true
 
-    uci_ok=1
     if [ "$mode" = "honk" ]; then
-        uci add_list 'dhcp.@dnsmasq[0].server=127.0.0.1#5335' || uci_ok=0
-        [ "$uci_ok" = 1 ] && { uci set 'dhcp.@dnsmasq[0].noresolv=1' || uci_ok=0; }
+        if ! uci add_list "dhcp.@dnsmasq[0].server=$TARGET_HONK"; then
+            dns_fail "dnsmasq upstream switch to $mode failed (uci)"
+            return 1
+        fi
+        if ! uci set 'dhcp.@dnsmasq[0].noresolv=1'; then
+            dns_fail "dnsmasq upstream switch to $mode failed (uci)"
+            return 1
+        fi
     else
-        uci add_list 'dhcp.@dnsmasq[0].server=223.5.5.5' || uci_ok=0
-        [ "$uci_ok" = 1 ] && { uci add_list 'dhcp.@dnsmasq[0].server=119.29.29.29' || uci_ok=0; }
+        if ! uci add_list "dhcp.@dnsmasq[0].server=$TARGET_PUBLIC_1"; then
+            dns_fail "dnsmasq upstream switch to $mode failed (uci)"
+            return 1
+        fi
+        if ! uci add_list "dhcp.@dnsmasq[0].server=$TARGET_PUBLIC_2"; then
+            dns_fail "dnsmasq upstream switch to $mode failed (uci)"
+            return 1
+        fi
         uci -q delete 'dhcp.@dnsmasq[0].noresolv' 2>/dev/null || true
     fi
-    [ "$uci_ok" = 1 ] && { uci commit dhcp || uci_ok=0; }
-    if [ "$uci_ok" != "1" ]; then
-        dns_state_write failed
-        log "dnsmasq upstream switch to $mode failed (uci)"
+
+    if ! uci commit dhcp; then
+        dns_fail "dnsmasq upstream switch to $mode failed (uci)"
         return 1
     fi
 
-    if ! /etc/init.d/dnsmasq restart >/dev/null 2>&1; then
-        dns_state_write failed
-        log "dnsmasq restart failed while switching to $mode"
-        return 1
-    fi
-
-    dns_state_write "$mode"
-    log "dnsmasq upstream switched to $mode"
-    return 0
+    restart_dnsmasq "$mode" "dnsmasq restart failed while switching to $mode"
 }
 
 # 解析 honk 配置顶层的 datapath 后端（xdp / tun / tc）。
@@ -185,12 +208,48 @@ read_datapath() {
         }'
 }
 
-# 5335 是否在监听：UDP 看 local_address 端口已绑定；TCP 要求 state 0A（LISTEN）。
-# 端口在 /proc/net/* 里是 4 位大写十六进制。
-listening_5335() {
+# 解析 DNS 监听端口：读 config.dae 与 config.d/*.dae 的 `bind:` 行（忽略注释/引号/空白），
+# 支持 `127.0.0.1:5335`、`tcp+udp://127.0.0.1:5335`、`[::1]:5335` 等写法（去 `://` 前的 scheme、
+# 去 `/` 后缀、取末个 `:` 后的数字）。取不到或不在 1..65535 → 5335。
+# 上游主机仍固定 127.0.0.1（本轮只解析端口）。
+resolve_dns_port() {
+    local v port
+
+    v="$({
+        [ -r "$HONK_CONFIG" ] && cat "$HONK_CONFIG"
+        for f in "$HONK_CONF_DIR"/*.dae; do
+            [ -r "$f" ] && cat "$f"
+        done
+    } 2>/dev/null \
+        | sed -n 's/^[[:space:]]*bind[[:space:]]*:[[:space:]]*//p' \
+        | sed 's/#.*$//' \
+        | tr -d " \t'\"\r" \
+        | sed -n '$p')"
+
+    v="${v#*://}"
+    v="${v%%/*}"
+    case "$v" in
+    *:*) port="${v##*:}" ;;
+    *) port="" ;;
+    esac
+    case "$port" in
+    ''|*[!0-9]*) printf '%s\n' 5335; return 0 ;;
+    esac
+    port="$(printf '%s' "$port" | sed 's/^0*//')"
+    [ -n "$port" ] || { printf '%s\n' 5335; return 0; }
+    if [ "${#port}" -gt 5 ] || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
+        printf '%s\n' 5335
+        return 0
+    fi
+    printf '%s\n' "$port"
+}
+
+# DNS 监听端口是否在监听：UDP 看 local_address 端口已绑定；TCP 要求 state 0A（LISTEN）。
+# 端口取自配置解析（$DNS_PORT，默认 5335），在 /proc/net/* 里是 4 位大写十六进制。
+dns_listening() {
     local hex f
 
-    hex="$(printf '%04X' "$LISTEN_PORT")"
+    hex="$(printf '%04X' "$DNS_PORT")"
 
     for f in /proc/net/udp /proc/net/udp6; do
         [ -r "$f" ] || continue
@@ -205,19 +264,34 @@ listening_5335() {
     return 1
 }
 
+warn_ip_once() {
+    if [ "$IP_WARNED" != "1" ]; then
+        log "warning: $1; skipping default-route wait for that address family"
+        IP_WARNED=1
+    fi
+}
+
 # 是否有该地址族的「可路由」全局地址：
 #   IPv4：scope global 的 inet 地址任意一条即算。
 #   IPv6：排除 ULA（fc00::/7，fc/fd 开头）与 link-local（fe80::/10，fe8..feb 开头）——
 #         OpenWrt 默认 LAN 的 ULA 也是 scope global；若把它算作启用 IPv6，IPv4-only 的 WAN 上
 #         route_ready 会无限等待永不出现的 IPv6 默认路由，honk-core 永远起不来。
+#   ip 读取失败（含命令缺失）→ 首次记 warning 并返回 1（fail-open，不阻塞启动；命令成功但输出为空不告警）。
 has_global_addr() {
+    local out
+
+    if ! out="$(ip -"$1" addr show scope global 2>/dev/null)"; then
+        warn_ip_once "failed to read IPv$1 global addresses"
+        return 1
+    fi
+
     case "$1" in
     4)
-        ip -4 addr show scope global 2>/dev/null \
+        printf '%s\n' "$out" \
             | awk '{ for (i = 1; i <= NF; i++) if ($i == "inet") found = 1 } END { exit(found ? 0 : 1) }'
         ;;
     6)
-        ip -6 addr show scope global 2>/dev/null \
+        printf '%s\n' "$out" \
             | awk '{
                 for (i = 1; i <= NF; i++)
                     if ($i == "inet6") {
@@ -239,7 +313,7 @@ has_default_route() {
     ip -"$1" route show default 2>/dev/null | grep -qE '^default (via|dev) '
 }
 
-# 就绪条件：对每个「有 scope global 地址」的地址族，都要求存在默认路由。
+# 就绪条件：对存在可路由全局地址的地址族（IPv6 已排除 ULA/link-local），要求存在默认路由。
 route_ready() {
     if has_global_addr 4 && ! has_default_route 4; then
         return 1
@@ -263,21 +337,34 @@ on_term() {
 }
 
 run() {
-    backend=""
-
-    RUN_STOPPING=0
-    RUN_CHILD=""
-    RUN_WATCHER=""
-
     trap on_term TERM INT
 
     backend="$(read_datapath)"
 
+    # 一次性 reload 启动标记（由 init 的 reload_service 写入，消费即删）：有效则跳过启动阶段的 public 切换。
+    reload_start=0
+    if [ -e "$RELOAD_MARK" ]; then
+        if [ -n "$(find "$RELOAD_MARK" -mmin -2 2>/dev/null)" ]; then
+            reload_start=1
+        fi
+        rm -f "$RELOAD_MARK"
+    fi
+
+    # reload 判定与启动等待复用同一次默认路由快照：采样为真后路由立刻掉落，
+    # 仍直接拉起 honk-core，由准入失败触发公共 DNS 回退，避免落入无超时等待且 DNS 停在 5335。
+    need_route_wait=0
+    case "$backend" in
+    xdp|tun)
+        if ! route_ready; then
+            need_route_wait=1
+        fi
+        ;;
+    esac
+
     # 启动阶段先置公共 DNS；reload 触发的新实例保持当前上游（避免 5335 → public → 5335 抖动）。
-    # 例外：reload 时后端为 xdp/tun 且默认路由尚未就绪 —— 接下来要等待路由，先把 DNS 落回公共，
-    # 避免长时间停在无人监听的 5335。
-    if [ "${DAEUNIVERSE_RELOAD_START:-0}" = "1" ]; then
-        if { [ "$backend" = "xdp" ] || [ "$backend" = "tun" ]; } && ! route_ready; then
+    # reload 时若快照判定需要等待路由，先把 DNS 落回公共，避免长时间停在无人监听的 5335。
+    if [ "$reload_start" = "1" ]; then
+        if [ "$need_route_wait" = "1" ]; then
             log "reload start while waiting for default route (datapath=$backend): falling back to public DNS"
             dns_switch public || true
         else
@@ -291,18 +378,19 @@ run() {
 
     # XDP / TUN：START=96 时 PPPoE 的默认路由可能还没就绪，等它出现再拉起核心。
     # TC 不依赖默认路由，直接起，避免阻塞开机。
-    if [ "$backend" = "xdp" ] || [ "$backend" = "tun" ]; then
-        if ! route_ready; then
-            log "waiting for default route before starting honk-core (datapath=$backend)"
-            while :; do
-                [ "$RUN_STOPPING" = "1" ] && return 0
-                if route_ready; then
-                    log "default route ready (datapath=$backend)"
-                    break
-                fi
-                sleep 1
-            done
-        fi
+    if [ "$need_route_wait" = "1" ]; then
+        log "waiting for default route before starting honk-core (datapath=$backend)"
+        waited=0
+        while ! route_ready; do
+            [ "$RUN_STOPPING" = "1" ] && return 0
+            sleep 1
+            waited=$((waited + 1))
+            if [ "$WAIT_LOG_SECONDS" -gt 0 ] && [ $((waited % WAIT_LOG_SECONDS)) -eq 0 ]; then
+                log "still waiting for default route (datapath=$backend, ${waited}s)"
+            fi
+        done
+        log "default route ready (datapath=$backend)"
+        [ "$RUN_STOPPING" = "1" ] && return 0
     fi
 
     [ "$RUN_STOPPING" = "1" ] && return 0
@@ -311,14 +399,14 @@ run() {
     RUN_CHILD=$!
     log "honk-core spawned (pid=$RUN_CHILD)"
 
-    # 就绪 watcher：子进程存活且 5335 监听连续稳定 SETTLE_SECONDS 秒后切到 5335；
+    # 就绪 watcher：子进程存活且 DNS 监听端口（默认 5335）连续稳定达到 SETTLE_SECONDS 轮（约同等秒数）后切过去；
     # 切换失败时记一次日志并每秒重试，直到成功或子进程退出。
     (
         trap 'exit 0' TERM INT
         ok=0
         logged=0
         while kill -0 "$RUN_CHILD" 2>/dev/null; do
-            if listening_5335; then
+            if dns_listening; then
                 ok=$((ok + 1))
                 if [ "$ok" -ge "$SETTLE_SECONDS" ]; then
                     dns_switch honk
@@ -370,6 +458,10 @@ run() {
     exit "$rc"
 }
 
+# 运行期常量：DNS 监听端口由配置解析（取不到/非法回退 5335）；dnsmasq 上游主机固定 127.0.0.1。
+DNS_PORT="$(resolve_dns_port)"
+TARGET_HONK="127.0.0.1#$DNS_PORT"
+
 case "$1" in
 dns)
     dns_switch "$2"
@@ -380,7 +472,7 @@ run)
     exit $?
     ;;
 *)
-    echo "usage: $0 dns <honk|public> | run" >&2
+    usage
     exit 1
     ;;
 esac
