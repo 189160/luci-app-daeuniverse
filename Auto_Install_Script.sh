@@ -11,7 +11,7 @@ PKGS=""
 # 核心服务名（统一为 daeuniverse）与"本次是否更新了核心"标记（供安装后按需重启使用）
 CORE_SVC="daeuniverse"
 CORE_UPDATED=0
-# 本次计划安装的引擎（geo 软链按需建；honk / dae 二者独立）
+# 本次计划安装的引擎（honk / dae 二者独立）
 WANT_HONK=0
 WANT_DAE=0
 
@@ -464,10 +464,9 @@ for op in luci-app-honk luci-app-dae luci-i18n-honk-zh-cn luci-i18n-dae-zh-cn; d
 done
 
 echo ""
-info "刷新 LuCI 缓存 ..."
+info "清理 LuCI 缓存并重启 rpcd ..."
 rm -rf /tmp/luci-indexcache /tmp/luci-modulecache 2>/dev/null
 /etc/init.d/rpcd restart    >/dev/null 2>&1
-/etc/init.d/uhttpd restart  >/dev/null 2>&1
 
 echo ""
 info "准备 geo 数据（/usr/share/v2ray）..."
@@ -500,6 +499,6 @@ echo ""
 echo "下一步："
 echo "  1. LuCI 界面：服务 → DAE Universe（若看不到请清浏览器缓存或重新登录）"
 echo "  2. 命令行启用：uci set daeuniverse.config.enabled=1; uci set daeuniverse.config.core=honk; uci commit daeuniverse; /etc/init.d/daeuniverse start"
-echo "  3. geo 数据缺失时会自动补装 v2ray-geoip/v2ray-geosite 并建好软链"
+echo "  3. geo 数据缺失时会自动补装 v2ray-geoip/v2ray-geosite"
 echo "  4. 首次使用请先在 Node Settings 页签（或 /etc/daeuniverse/honk/config.d/node.dae、/etc/daeuniverse/dae/config.d/node.dae）"
 echo "     把示例节点/订阅替换成自己的，再启用服务，否则核心会拒绝启动"

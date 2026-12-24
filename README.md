@@ -21,7 +21,7 @@ OpenWrt / ImmortalWrt（25.x，**apk** 体系）双核心透明代理套件：ho
 curl -fsSL "https://raw.githubusercontent.com/189160/luci-app-daeuniverse/main/Auto_Install_Script.sh" | sh -s
 ```
 
-无参数时安装 `honk` + `luci-app-daeuniverse` + 中文语言包（默认只装 honk 核心，dae 按需）；`sh -s dae` 追加安装 dae 核心；`sh -s honk dae` 两个都装；`sh -s luci-app-daeuniverse` 只装界面。脚本从 Release 取 `SHA256SUMS` 校验 apk，安装后补齐 geo 数据并刷新 LuCI 缓存。
+无参数时安装 `honk` + `luci-app-daeuniverse` + 中文语言包（默认只装 honk 核心，dae 按需）；`sh -s dae` 追加安装 dae 核心；`sh -s honk dae` 两个都装；`sh -s luci-app-daeuniverse` 只装界面。脚本从 Release 取 `SHA256SUMS` 校验 apk，安装后补齐 geo 数据，清理 LuCI 菜单缓存并重启 rpcd（不重启 uhttpd/nginx 等 Web 服务）。
 
 脚本参数（见 `-h`）：`--repo <OWNER/REPO>`（或环境变量 `REPO`）、`--no-proxy`（关闭 GitHub 加速，直连下载）、`--gh-proxy [URL]`（加速前缀，默认 `https://ghfast.top`，或 `GH_PROXY`）、`--force`（版本相同时也强制重装）。
 
