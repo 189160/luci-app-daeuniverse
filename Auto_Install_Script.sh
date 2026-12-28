@@ -3,7 +3,7 @@
 REPO="${REPO:-189160/luci-app-daeuniverse}"
 LANGS="zh-cn zh_Hans zh_cn"
 FORCE=0
-GH_PROXY="${GH_PROXY:-https://ghfast.top}"
+GH_PROXY="${GH_PROXY:-https://ghproxy.io}"
 PLANFILE="/tmp/daeuniverse-plan.$$"
 DECIDED="/tmp/daeuniverse-decide.$$"
 PKGS=""
@@ -35,7 +35,7 @@ usage() {
   --repo=<OWNER/REPO>   同上
   --force               版本相同时也强制重装
   --no-proxy            关闭 GitHub 加速，直连下载
-  --gh-proxy [URL]      指定 GitHub 加速前缀（默认 https://ghfast.top；也可 export GH_PROXY=...）
+  --gh-proxy [URL]      指定 GitHub 加速前缀（默认 https://ghproxy.io；也可 export GH_PROXY=...）
   --keep-dep            （已废弃，仅为兼容旧命令保留；不再拆包剔除依赖）
   --keep-core           （已废除）随包核心已含 native_api，原护栏前提不再成立，识别到即报错退出
   --replace-core        （已废除）同上
@@ -57,7 +57,7 @@ die() { echo "✗ $*"; exit 1; }
 info() { echo "→ $*"; }
 ok() { echo "✓ $*"; }
 
-# GitHub 加速前缀（默认 ghfast.top，--no-proxy 或 GH_PROXY= 关闭）
+# GitHub 加速前缀（默认 ghproxy.io，--no-proxy 或 GH_PROXY= 关闭）
 gurl() {
     if [ -n "$GH_PROXY" ]; then
         printf '%s/%s' "${GH_PROXY%/}" "$1"
@@ -72,7 +72,7 @@ while [ $# -gt 0 ]; do
         --repo=*)      REPO="${1#--repo=}"; shift ;;
         --force)       FORCE=1; shift ;;
         --no-proxy)    GH_PROXY=""; shift ;;
-        --gh-proxy)    GH_PROXY="${2:-https://ghfast.top}"; shift 2 ;;
+        --gh-proxy)    GH_PROXY="${2:-https://ghproxy.io}"; shift 2 ;;
         --gh-proxy=*)  GH_PROXY="${1#--gh-proxy=}"; shift ;;
         --keep-dep)    shift ;;   # 兼容旧命令行：vmlinux-btf 已由 CI 断言保证，无需安装时处理
         # 已废除：随包核心现已含 native_api，原"核心不含该功能"的护栏前提不再成立。
